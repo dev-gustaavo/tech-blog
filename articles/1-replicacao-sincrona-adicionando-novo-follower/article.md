@@ -19,7 +19,13 @@ Em arquiteturas mais modernas, usando algum Cloud Provider, adicionar um novo fo
 
 Vamos relembrar alguns pontos. Primeiro, o *snapshot* nada mais é do que uma foto do estado atual de um banco de dados. Segundo, o WAL é um acrônimo para *Write Ahead Log* e é a partir dele que o banco sabe o que ele precisa escrever de fato nas tabelas (para maiores detalhes, [leia o primeiro artigo desta série de replicação](https://medium.com/@gtbarbosa/replica%C3%A7%C3%A3o-s%C3%ADncrona-o-que-ela-garante-e-quanto-custa-single-leader-replication-a25833391423)).
 
-Quando adicionamos uma nova réplica em nossa arquitetura, precisamos garantir que ela contenha os dados históricos, a fim de garantir a consistência dos dados entre todas as réplicas. Para isso, no processo de adicionar uma nova réplica, o primeiro passo é fazer o *snapshot* de uma das réplicas já presentes na arquitetura, geralmente do *leader*. Neste *snapshot* a gente também vai capturar a posição em que o WAL está e isso é importante, por que novas escritas continuam acontecendo e também queremos garantir que elas cheguem na nova réplica.
+Quando adicionamos uma nova réplica em nossa arquitetura, precisamos garantir que ela contenha os dados históricos, a fim de garantir a consistência dos dados entre todas as réplicas e a posição exata do WAL que as demais réplicas estão no momento do snapshot. Se isso não for feito, alguns problemas podem acontecer:
+
+- A réplica pode não entrar em sincronia com as demais, por não estar no mesmo estado que todas as réplicas. Ela basicamente será rejeitada
+- A réplica adicionada pode apresentar inconsistência ou ausência de dados no momento da leitura
+- A réplica pode ser aceita, mas dar erro ao tentar receber o dado, por não estar no mesmo ponto do WAL que as demais
+
+Para resolver estes problemas, no processo de adicionar uma nova réplica, o primeiro passo é fazer o *snapshot* de uma das réplicas já presentes na arquitetura, geralmente do *leader*. Neste *snapshot* a gente também vai capturar a posição em que o WAL está e isso é importante, por que novas escritas continuam acontecendo e também queremos garantir que elas cheguem na nova réplica.
 
 <p align="center"><img src="img/snapshot-wal.png"></p>
 
@@ -37,6 +43,8 @@ A partir da posição indicada, o *leader* lê o WAL e envia os dados de forma o
 
 Todas as operações citadas acontecem enquanto o *leader* continua recebendo escritas, ou seja, a réplica está correndo atrás de algo que continua se movendo. Quando a réplica chega na mesma posição do WAL que o *leader* está, chamamos isso de *catch-up* e então a nova réplica passa a receber os dados praticamente em tempo real, conforme vimos no [artigo anterior](https://medium.com/@gtbarbosa/replica%C3%A7%C3%A3o-s%C3%ADncrona-o-que-ela-garante-e-quanto-custa-single-leader-replication-a25833391423). Tudo isso pressupõe que o *leader* ainda tem o WAL desde a posição do *snapshot*. Mas será que ele tem?
 
+<p align="center"><img src="img/catching-up.png"></p>
+
 # Lidando Com Limpeza do WAL
 
 Como vimos no [primeiro artigo](https://medium.com/@gtbarbosa/replica%C3%A7%C3%A3o-s%C3%ADncrona-o-que-ela-garante-e-quanto-custa-single-leader-replication-a25833391423), o WAL é um arquivo de *logging* que armazena sequencialmente as operações de escrita no banco e isso tem um custo. Quanto mais dados retidos, maior o tamanho de ocupação em disco, aumentando a chance de degradar o banco em operação. Por isso, é comum que os bancos de dados, em determinado momento, façam a reciclagem do WAL, a fim de garantir uma operação saudável ao banco de dados. É como se adicionar uma nova réplica fosse um plano secundário ao banco e manter a saúde da operação do banco fosse o plano primário e isso traz um risco associado ao *setup* de uma nova réplica.
@@ -50,10 +58,9 @@ Mas afinal, o que fazer se o WAL for reciclado durante o *setup* de uma nova ré
 A solução mais trivial e mais simples é garantir um mínimo de retenção dos *logs*. A retenção funciona de maneiras diferentes a depender do banco de dados que você esteja trabalhando, por isso, é extremamente importante conferir na documentação oficial. Para efeitos didáticos, abaixo vou deixar dois exemplos (PostgreSQL e MySQL).
 
 - **PostgreSQL**: ele trabalha na retenção por tamanho. Na configuração do banco, você consegue determinar o tamanho mínimo de retenção de *logs*;
-
 - **MySQL**: já o MySQL, lida com a retenção por tempo. Na configuração do banco, Você consegue determinar o tempo de retenção dos *logs*.
 
-Desta forma, conseguimos lidar com uma nova réplica, garantindo que ela seja adicionada antes da reciclagem do WAL.
+Desta forma, conseguimos adicionar uma nova réplica, garantindo que ela seja adicionada antes da reciclagem do WAL.
 
 ## Reserva do WAL Ancorada à Réplica
 
@@ -73,10 +80,17 @@ Essa prática também funciona diferente a depender do banco que você esteja us
 
 Já que o ponto importante para garantir a consistência entre todas as réplicas é o WAL, outra estratégia pode ser, arquivar os *logs*. Isso garante que tenhamos uma cópia dos *logs* fora do *node* do banco e caso sejam reciclados, ainda tenhamos da onde restaurar.
 
-Na prática, essa abordagem envolve configurar o banco para que cada *append only* que ocorra, seja armazenado fisicamente em um storage, antes que a reciclagem aconteça e somente depois da confirmação que o arquivamento aconteceu efetivamente. No processo de *setup* da nova réplica, fazemos a restauração deste storage, garantindo a consistência entre todas as reṕlicas e o novo *follower*.
+Na prática, essa abordagem envolve configurar o banco para que cada *append only* que ocorra, seja armazenado fisicamente em um storage, antes que a reciclagem aconteça somente depois da confirmação que o arquivamento aconteceu efetivamente. No processo de *setup* da nova réplica, fazemos a restauração deste storage, garantindo a consistência entre todas as reṕlicas e o novo *follower*.
 
 Esse modelo precisa que, o banco esteja configurado para armazenar os *logs* em um *object storage*. No PostgreSQL por exemplo, você define um `archive_command`, que envia o arquivo para um local seguro. Para que a réplica consiga ler o WAL, você pode definir o `restore_command`.
 
+# Conclusão
+
+Ao longo deste artigo destrinchamos os conceitos de como adicionar uma nova réplica em uma arquitetura de réplica de bancos de dados, que já esteja operando há um tempo. Esses conceitos são abstraídos por cloud providers, no entanto, é de suma importância conhece-los, para que em eventuais problemas, saibamos lidar com eles, principalmente em soluções mais artesanais, que não dependam de um cloud provider.
+
+Os conceitos citados foram retirados do livro DDIA (Design Data Intensive Application) do Martin Kleppmann, para maiores detalhes, recomendo fortemente o livro, além de experiências em um laboratório experimental.
+
+POC: https://github.com/dev-gustaavo/poc-sync-replication-db
 
 # Fontes
 
